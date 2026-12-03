@@ -5,6 +5,7 @@ Subject: [PATCH] sockets: Return copied bytes from truncated recvmsg
 
 
 Upstream-PR: https://github.com/lwip-tcpip/lwip/pull/115
+Upstream-Commit: 9914fc2fd7cb1326478f87706bc4785d0de1bda1
 Backport-to: lwIP 2.2.1
 
 ---

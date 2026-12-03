@@ -5,6 +5,7 @@ Subject: [PATCH] mqtt: Reject Remaining Length continuation after four bytes
 
 
 Upstream-PR: https://github.com/lwip-tcpip/lwip/pull/114
+Upstream-Commit: f0367c58a463c1cfb375577b84e7fdcf6078eb54
 Backport-to: lwIP 2.2.1
 The release lacks master's rx_overflow test; retain the new length tests
 without importing that unrelated existing test.

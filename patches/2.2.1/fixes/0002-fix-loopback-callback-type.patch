@@ -5,6 +5,7 @@ Subject: [PATCH] netif: Use a type-correct loopback poll callback
 
 
 Upstream-PR: https://github.com/lwip-tcpip/lwip/pull/113
+Upstream-Commit: ccac74c80a90ad027215eeb59158dc724555a215
 Backport-to: lwIP 2.2.1
 
 ---

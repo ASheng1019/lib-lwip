@@ -28,8 +28,9 @@ A merge on master alone does not fix an older release archive.
 | Native patch | Topic |
 |---|---|
 |0016 sockaddr-lengths|Family-specific actual lengths and bounded copies for musl socket interfaces|
-|0017 udp-ancillary-data|RX/TX address and traffic-class metadata|
-|0018 udp-do-not-fragment|DF/EMSGSIZE, using0017 storage|
+|0017 udp-receive-traffic-class|Reviewed lwIP #125 receive-time TOS/traffic class|
+|0017a udp-packetinfo-and-transmit|Unikraft-specific packet-info and transmit metadata|
+|0018 udp-do-not-fragment|Reviewed lwIP #126 IPv4 UDP DF/EMSGSIZE|
 |0019 tcp-readiness|Persistent Unikraft eventpoll state; uses common/0006 callback|
 |0021 native-msghdr-iovlen-type|Derive iovec index type from the native libc declaration|
 
@@ -46,9 +47,8 @@ The2.2.1 port additionally handles callback_arg.socket and the new ACD module.
 
 The native metadata patches compile for IPv4-only, IPv6-only and dual-stack
 selections on both pinned versions. Only the dual-stack nghttpx profile is
-runtime-qualified. The IPv4 IP_MTU_DISCOVER adapter sets DF, preserves it when
-UDP allocates a separate header pbuf, and reports interface-MTU violations as
-EMSGSIZE through both sendmsg and sendto. It does not emulate Linux's PMTU cache.
+runtime-qualified. The IPv4 IP_MTU_DISCOVER adapter follows lwIP #126, using the UDP PCB
+DF flag and returning EMSGSIZE for datagrams exceeding the interface MTU. It does not emulate Linux's PMTU cache.
 
 The base submission series ends at dev/lwip-native-integration. It contains no
 independent ACK-deadline code or Kconfig setting. The separately retained

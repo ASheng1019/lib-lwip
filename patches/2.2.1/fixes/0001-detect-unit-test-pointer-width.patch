@@ -5,6 +5,7 @@ Subject: [PATCH] test: Detect pointer width on all GNU compiler targets
 
 
 Upstream-PR: https://github.com/lwip-tcpip/lwip/pull/112
+Upstream-Commit: 6aaa67a5d2eb16942ba0eb0c1d9de9a5f21a2bcc
 Backport-to: lwIP 2.2.1
 
 ---
