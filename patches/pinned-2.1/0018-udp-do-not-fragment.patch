@@ -1,171 +1,267 @@
-From: Sheng <hsdai22@m.fudan.edu.cn>
-Subject: [PATCH] Honor UDP DF requests and return EMSGSIZE consistently
+Subject: Backport IPv4 UDP do-not-fragment mode
+Upstream-PR: https://github.com/lwip-tcpip/lwip/pull/126
+Upstream-Commit: e7f0f9f0bccdabb6d6cb1c5449626b4be559ab0f
+Backport-to: pinned lwIP 2.1, musl supplies socket option constants.
 
-Unikraft socket adaptation: retain DF across separate UDP header allocation;
-report interface-MTU violations for sendmsg and sendto. Base: lwIP 2.1
-after native0017.
-
-diff --git a/src/api/api_msg.c b/src/api/api_msg.c
-index 3ea176a..9bc33eb 100644
---- a/src/api/api_msg.c
-+++ b/src/api/api_msg.c
-@@ -726,6 +726,7 @@ netconn_alloc(enum netconn_type t, netconn_callback callback)
-   conn->type = t;
- #if LWIP_NETBUF_RECVINFO
-   conn->recv_tos = 0;
-+  conn->dontfrag = 0;
- #endif
-   conn->pcb.tcp = NULL;
- #if LWIP_NETCONN_FULLDUPLEX
-@@ -1564,7 +1565,8 @@ lwip_netconn_do_send(void *m)
- #if LWIP_UDP
-         case NETCONN_UDP:
- #if LWIP_NETBUF_RECVINFO
--          if ((msg->msg.b->flags & (NETBUF_FLAG_TXINFO | NETBUF_FLAG_TXTOS))) {
-+          if ((msg->msg.b->flags & (NETBUF_FLAG_TXINFO | NETBUF_FLAG_TXTOS)) ||
-+              msg->conn->dontfrag) {
-             struct netbuf *buf = msg->msg.b;
-             struct udp_pcb *pcb = msg->conn->pcb.udp;
-             struct netif *nf = NULL;
-@@ -1617,6 +1619,14 @@ lwip_netconn_do_send(void *m)
-               err = ERR_RTE;
-               break;
-             }
-+            if (msg->conn->dontfrag && nf &&
-+                buf->p->tot_len + (IP_IS_V6(dest) ? 48 : 28) > nf->mtu) {
-+              buf->flags |= NETBUF_FLAG_TXSIZE;
-+              err = ERR_BUF;
-+              break;
-+            }
-+            if (msg->conn->dontfrag)
-+              buf->p->flags |= PBUF_FLAG_DONTFRAG;
-             if (buf->flags & NETBUF_FLAG_TXTOS)
-               pcb->tos = buf->tos;
-             if (nf && !ip_addr_isany(source)) {
+diff --git a/src/api/err.c b/src/api/err.c
+index dd2b62d..7f0a83c 100644
+--- a/src/api/err.c
++++ b/src/api/err.c
+@@ -62,7 +62,8 @@ static const int err_to_errno_table[] = {
+   ECONNABORTED,  /* ERR_ABRT       -13     Connection aborted.      */
+   ECONNRESET,    /* ERR_RST        -14     Connection reset.        */
+   ENOTCONN,      /* ERR_CLSD       -15     Connection closed.       */
+-  EIO            /* ERR_ARG        -16     Illegal argument.        */
++  EIO,           /* ERR_ARG        -16     Illegal argument.        */
++  EMSGSIZE       /* ERR_MSGSIZE    -17     Message too large.        */
+ };
+ 
+ int
+@@ -94,7 +95,8 @@ static const char *err_strerr[] = {
+   "Connection aborted.",    /* ERR_ABRT       -13 */
+   "Connection reset.",      /* ERR_RST        -14 */
+   "Connection closed.",     /* ERR_CLSD       -15 */
+-  "Illegal argument."       /* ERR_ARG        -16 */
++  "Illegal argument.",      /* ERR_ARG        -16 */
++  "Message too large."      /* ERR_MSGSIZE    -17 */
+ };
+ 
+ /**
 diff --git a/src/api/sockets.c b/src/api/sockets.c
-index fdb9e01..e469f97 100644
+index 3a52150..59f6ee0 100644
 --- a/src/api/sockets.c
 +++ b/src/api/sockets.c
-@@ -46,6 +46,9 @@
- #ifndef IP_RECVTOS
- #define IP_RECVTOS 13
- #endif
-+#ifndef IP_MTU_DISCOVER
-+#define IP_MTU_DISCOVER 10
-+#endif
- 
- #if LWIP_SOCKET /* don't build if not configured for use in lwipopts.h */
- 
-@@ -1664,6 +1667,14 @@ lwip_sendmsg(int s, const struct msghdr *msg, int flags)
- 
-       /* send the data */
-       err = netconn_send(sock->conn, &chain_buf);
-+#if LWIP_NETBUF_RECVINFO
-+      if (chain_buf.flags & NETBUF_FLAG_TXSIZE) {
-+        netbuf_free(&chain_buf);
-+        sock_set_errno(sock, EMSGSIZE);
-+        done_socket(sock);
-+        return -1;
-+      }
-+#endif
-     }
- 
-     /* deallocated the buffer */
-@@ -1779,6 +1790,14 @@ lwip_sendto(int s, const void *data, size_t size, int flags,
- 
-     /* send the data */
-     err = netconn_send(sock->conn, &buf);
-+#if LWIP_NETBUF_RECVINFO
-+  if (buf.flags & NETBUF_FLAG_TXSIZE) {
-+    netbuf_free(&buf);
-+    set_errno(EMSGSIZE);
-+    done_socket(sock);
-+    return -1;
-+  }
-+#endif
-   }
- 
-   /* deallocated the buffer */
-@@ -3601,6 +3620,13 @@ lwip_setsockopt_impl(int s, int level, int optname, const void *optval, socklen_
-                                                   NETCONN_UDP);
-           sock->conn->recv_tos = !!*(const int *)optval;
+@@ -3168,6 +3168,14 @@ lwip_getsockopt_impl(int s, int level, int optname, void *optval, socklen_t *opt
+           LWIP_DEBUGF(SOCKETS_DEBUG, ("lwip_getsockopt(%d, IPPROTO_IP, IP_TOS) = %d\n",
+                                       s, *(int *)optval));
            break;
++#if LWIP_IPV4 && LWIP_UDP && defined(IP_MTU_DISCOVER) && \
++    defined(IP_PMTUDISC_DONT) && defined(IP_PMTUDISC_DO)
 +        case IP_MTU_DISCOVER:
-+          LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int,
-+                                                  NETCONN_UDP);
-+          if (*(const int *)optval < 0 || *(const int *)optval > 3)
-+            return EINVAL;
-+          sock->conn->dontfrag = (*(const int *)optval >= 2);
++          LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, *optlen, int, NETCONN_UDP);
++          *(int *)optval = udp_is_flag_set(sock->conn->pcb.udp, UDP_FLAGS_DONTFRAG) ?
++                           IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
 +          break;
-         case IP_PKTINFO:
++#endif /* IPv4 UDP IP_MTU_DISCOVER */
+ #if LWIP_IPV4 && LWIP_NETBUF_RECVINFO && LWIP_UDP
+         case IP_RECVTOS:
+           LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, *optlen, int, NETCONN_UDP);
+@@ -3631,6 +3639,19 @@ lwip_setsockopt_impl(int s, int level, int optname, const void *optval, socklen_
+           LWIP_DEBUGF(SOCKETS_DEBUG, ("lwip_setsockopt(%d, IPPROTO_IP, IP_TOS, ..)-> %d\n",
+                                       s, sock->conn->pcb.ip->tos));
+           break;
++#if LWIP_IPV4 && LWIP_UDP && defined(IP_MTU_DISCOVER) && \
++    defined(IP_PMTUDISC_DONT) && defined(IP_PMTUDISC_DO)
++        case IP_MTU_DISCOVER:
++          LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
++          if (*(const int *)optval == IP_PMTUDISC_DO) {
++            udp_set_flags(sock->conn->pcb.udp, UDP_FLAGS_DONTFRAG);
++          } else if (*(const int *)optval == IP_PMTUDISC_DONT) {
++            udp_clear_flags(sock->conn->pcb.udp, UDP_FLAGS_DONTFRAG);
++          } else {
++            err = EINVAL;
++          }
++          break;
++#endif /* IPv4 UDP IP_MTU_DISCOVER */
+ #if LWIP_IPV4 && LWIP_NETBUF_RECVINFO && LWIP_UDP
+         case IP_RECVTOS:
            LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
-           if (*(const int *)optval) {
 diff --git a/src/core/ipv4/ip4.c b/src/core/ipv4/ip4.c
-index 26c26a9..8c39744 100644
+index 26c26a9..9f027ef 100644
 --- a/src/core/ipv4/ip4.c
 +++ b/src/core/ipv4/ip4.c
-@@ -926,7 +926,11 @@ ip4_output_if_opt_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *d
+@@ -819,29 +819,15 @@ ip4_output_if_opt(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
+ #endif /* IP_OPTIONS_SEND */
+ }
+ 
+-/**
+- * Same as ip_output_if() but 'src' address is not replaced by netif address
+- * when it is 'any'.
+- */
+-err_t
+-ip4_output_if_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
+-                  u8_t ttl, u8_t tos,
+-                  u8_t proto, struct netif *netif)
+-{
++static err_t
++ip4_output_if_src_impl(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
++                       u8_t ttl, u8_t tos, u8_t proto, struct netif *netif,
++                       u16_t ip_flags
+ #if IP_OPTIONS_SEND
+-  return ip4_output_if_opt_src(p, src, dest, ttl, tos, proto, netif, NULL, 0);
+-}
+-
+-/**
+- * Same as ip_output_if_opt() but 'src' address is not replaced by netif address
+- * when it is 'any'.
+- */
+-err_t
+-ip4_output_if_opt_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
+-                      u8_t ttl, u8_t tos, u8_t proto, struct netif *netif, void *ip_options,
+-                      u16_t optlen)
+-{
++                       , void *ip_options, u16_t optlen
+ #endif /* IP_OPTIONS_SEND */
++                       )
++{
+   struct ip_hdr *iphdr;
+   ip4_addr_t dest_addr;
+ #if CHECKSUM_GEN_IP_INLINE
+@@ -926,7 +912,10 @@ ip4_output_if_opt_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *d
  #if CHECKSUM_GEN_IP_INLINE
      chk_sum += iphdr->_len;
  #endif /* CHECKSUM_GEN_IP_INLINE */
 -    IPH_OFFSET_SET(iphdr, 0);
-+    IPH_OFFSET_SET(iphdr,
-+                   lwip_htons((p->flags & PBUF_FLAG_DONTFRAG) ? IP_DF : 0));
++    IPH_OFFSET_SET(iphdr, lwip_htons(ip_flags));
 +#if CHECKSUM_GEN_IP_INLINE
 +    chk_sum += iphdr->_offset;
-+#endif
++#endif /* CHECKSUM_GEN_IP_INLINE */
      IPH_ID_SET(iphdr, lwip_htons(ip_id));
  #if CHECKSUM_GEN_IP_INLINE
      chk_sum += iphdr->_id;
+@@ -1007,6 +996,62 @@ ip4_output_if_opt_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *d
+   return netif->output(netif, p, dest);
+ }
+ 
++/**
++ * Same as ip_output_if() but 'src' address is not replaced by netif address
++ * when it is 'any'.
++ */
++err_t
++ip4_output_if_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
++                  u8_t ttl, u8_t tos, u8_t proto, struct netif *netif)
++{
++  return ip4_output_if_src_impl(p, src, dest, ttl, tos, proto, netif, 0
++#if IP_OPTIONS_SEND
++                               , NULL, 0
++#endif /* IP_OPTIONS_SEND */
++                               );
++}
++
++#if IP_OPTIONS_SEND
++/**
++ * Same as ip_output_if_opt() but 'src' address is not replaced by netif address
++ * when it is 'any'.
++ */
++err_t
++ip4_output_if_opt_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
++                      u8_t ttl, u8_t tos, u8_t proto, struct netif *netif, void *ip_options,
++                      u16_t optlen)
++{
++  return ip4_output_if_src_impl(p, src, dest, ttl, tos, proto, netif, 0,
++                               ip_options, optlen);
++}
++#endif /* IP_OPTIONS_SEND */
++
++#if LWIP_UDP
++/**
++ * Generate an IPv4 header with DF set and send through the selected netif.
++ * Return ERR_MSGSIZE if the datagram exceeds the IPv4 length limit or the
++ * interface MTU (when nonzero). No IP options or supplied headers.
++ */
++err_t
++ip4_output_if_src_dontfrag(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
++                          u8_t ttl, u8_t tos, u8_t proto, struct netif *netif)
++{
++  u32_t packet_len = (u32_t)p->tot_len + IP_HLEN;
++
++  LWIP_ASSERT_CORE_LOCKED();
++  LWIP_ERROR("ip4_output_if_src_dontfrag: requires destination", dest != LWIP_IP_HDRINCL,
++             return ERR_ARG);
++  if ((packet_len > 0xffffU) || (netif->mtu && (packet_len > netif->mtu))) {
++    return ERR_MSGSIZE;
++  }
++  return ip4_output_if_src_impl(p, src, dest, ttl, tos, proto, netif, IP_DF
++#if IP_OPTIONS_SEND
++                               , NULL, 0
++#endif /* IP_OPTIONS_SEND */
++                               );
++}
++#endif /* LWIP_UDP */
++
+ /**
+  * Simple interface to ip_output_if. It finds the outgoing network
+  * interface and calls upon ip_output_if to do the actual work.
 diff --git a/src/core/udp.c b/src/core/udp.c
-index 0b609d3..d654b36 100644
+index 0b609d3..9cf62fa 100644
 --- a/src/core/udp.c
 +++ b/src/core/udp.c
-@@ -766,7 +766,10 @@ udp_sendto_if_src_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *d
-       return ERR_MEM;
-     }
-     if (p->tot_len != 0) {
--      /* chain header q in front of given pbuf p (only if p contains data) */
-+      /* IP output sees q, so retain DF when a separate UDP header is needed. */
-+    q->flags |= p->flags & PBUF_FLAG_DONTFRAG;
+@@ -742,6 +742,16 @@ udp_sendto_if_src_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *d
+   }
+ #endif /* LWIP_IPV4 && IP_SOF_BROADCAST */
+ 
++#if LWIP_IPV4
++  /* Check the selected interface before allocating or prepending headers. */
++  if (IP_IS_V4(dst_ip) && udp_is_flag_set(pcb, UDP_FLAGS_DONTFRAG)) {
++    u32_t packet_len = (u32_t)p->tot_len + UDP_HLEN + IP_HLEN;
++    if ((packet_len > 0xffffU) || (netif->mtu && (packet_len > netif->mtu))) {
++      return ERR_MSGSIZE;
++    }
++  }
++#endif /* LWIP_IPV4 */
 +
-+    /* chain header q in front of given pbuf p (only if p contains data) */
-       pbuf_chain(q, p);
-     }
-     /* first pbuf q points to header pbuf */
-diff --git a/src/include/lwip/api.h b/src/include/lwip/api.h
-index 9a84818..172c93b 100644
---- a/src/include/lwip/api.h
-+++ b/src/include/lwip/api.h
-@@ -218,6 +218,7 @@ typedef void (* netconn_callback)(struct netconn *, enum netconn_evt, u16_t len)
- struct netconn {
- #if LWIP_NETBUF_RECVINFO
-   u8_t recv_tos;
-+  u8_t dontfrag;
- #endif
-   /** type of the netconn (TCP, UDP or RAW) */
-   enum netconn_type type;
-diff --git a/src/include/lwip/netbuf.h b/src/include/lwip/netbuf.h
-index 3cdf65f..ca662cd 100644
---- a/src/include/lwip/netbuf.h
-+++ b/src/include/lwip/netbuf.h
-@@ -57,6 +57,7 @@ extern "C" {
- #define NETBUF_FLAG_CHKSUM      0x02
- #define NETBUF_FLAG_TXINFO 0x04
- #define NETBUF_FLAG_TXTOS 0x08
-+#define NETBUF_FLAG_TXSIZE 0x10
+   /* if the PCB is not yet bound to a port, bind it here */
+   if (pcb->local_port == 0) {
+     LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_TRACE, ("udp_send: not yet bound to a port, binding now\n"));
+@@ -890,7 +900,15 @@ udp_sendto_if_src_chksum(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *d
+   LWIP_DEBUGF(UDP_DEBUG, ("udp_send: ip_output_if (,,,,0x%02"X16_F",)\n", (u16_t)ip_proto));
+   /* output to IP */
+   NETIF_SET_HINTS(netif, &(pcb->netif_hints));
+-  err = ip_output_if_src(q, src_ip, dst_ip, ttl, pcb->tos, ip_proto, netif);
++#if LWIP_IPV4
++  if (IP_IS_V4(dst_ip) && udp_is_flag_set(pcb, UDP_FLAGS_DONTFRAG)) {
++    err = ip4_output_if_src_dontfrag(q, ip_2_ip4(src_ip), ip_2_ip4(dst_ip),
++                                    ttl, pcb->tos, ip_proto, netif);
++  } else
++#endif /* LWIP_IPV4 */
++  {
++    err = ip_output_if_src(q, src_ip, dst_ip, ttl, pcb->tos, ip_proto, netif);
++  }
+   NETIF_RESET_HINTS(netif);
  
- /** "Network buffer" - contains data and addressing info */
- struct netbuf {
-diff --git a/src/include/lwip/pbuf.h b/src/include/lwip/pbuf.h
-index e5daf96..8face6b 100644
---- a/src/include/lwip/pbuf.h
-+++ b/src/include/lwip/pbuf.h
-@@ -181,6 +181,7 @@ typedef enum {
- #define PBUF_FLAG_LLMCAST   0x10U
- /** indicates this pbuf includes a TCP FIN flag */
- #define PBUF_FLAG_TCP_FIN   0x20U
-+#define PBUF_FLAG_DONTFRAG 0x40U
+   /* @todo: must this be increased even if error occurred? */
+diff --git a/src/include/lwip/err.h b/src/include/lwip/err.h
+index 887d9b3..0588d10 100644
+--- a/src/include/lwip/err.h
++++ b/src/include/lwip/err.h
+@@ -85,7 +85,9 @@ typedef enum {
+ /** Connection closed.       */
+   ERR_CLSD       = -15,
+ /** Illegal argument.        */
+-  ERR_ARG        = -16
++  ERR_ARG        = -16,
++/** Message too large.       */
++  ERR_MSGSIZE    = -17
+ } err_enum_t;
  
- /** Main packet buffer struct */
- struct pbuf {
+ /** Define LWIP_ERR_T in cc.h if you want to use
+diff --git a/src/include/lwip/ip4.h b/src/include/lwip/ip4.h
+index fd35a33..a7bb844 100644
+--- a/src/include/lwip/ip4.h
++++ b/src/include/lwip/ip4.h
+@@ -75,6 +75,10 @@ err_t ip4_output_if(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *des
+        u8_t ttl, u8_t tos, u8_t proto, struct netif *netif);
+ err_t ip4_output_if_src(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
+        u8_t ttl, u8_t tos, u8_t proto, struct netif *netif);
++#if LWIP_UDP
++err_t ip4_output_if_src_dontfrag(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
++       u8_t ttl, u8_t tos, u8_t proto, struct netif *netif);
++#endif /* LWIP_UDP */
+ #if LWIP_NETIF_USE_HINTS
+ err_t ip4_output_hinted(struct pbuf *p, const ip4_addr_t *src, const ip4_addr_t *dest,
+        u8_t ttl, u8_t tos, u8_t proto, struct netif_hint *netif_hint);
+diff --git a/src/include/lwip/udp.h b/src/include/lwip/udp.h
+index b1c78e5..9cac47f 100644
+--- a/src/include/lwip/udp.h
++++ b/src/include/lwip/udp.h
+@@ -57,6 +57,10 @@ extern "C" {
+ #define UDP_FLAGS_UDPLITE        0x02U
+ #define UDP_FLAGS_CONNECTED      0x04U
+ #define UDP_FLAGS_MULTICAST_LOOP 0x08U
++#if LWIP_IPV4
++/** Request IPv4 output with DF set. */
++#define UDP_FLAGS_DONTFRAG       0x10U
++#endif /* LWIP_IPV4 */
+ 
+ struct udp_pcb;
+ 
