@@ -1,0 +1,251 @@
+Subject: Backport UDP receive traffic class
+Upstream-PR: https://github.com/lwip-tcpip/lwip/pull/125
+Upstream-Commit: a1595c64ede979a738bdb0df8a25194c3de6d4e8
+Backport-to: pinned lwIP 2.1, musl supplies socket constants.
+
+diff --git a/src/api/api_msg.c b/src/api/api_msg.c
+index 3f08e03..db36942 100644
+--- a/src/api/api_msg.c
++++ b/src/api/api_msg.c
+@@ -258,6 +258,7 @@ recv_udp(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+     ip_addr_set(&buf->addr, addr);
+     buf->port = port;
+ #if LWIP_NETBUF_RECVINFO
++    buf->flags = 0;
+     if (conn->flags & NETCONN_FLAG_PKTINFO) {
+       /* get the UDP header - always in the first pbuf, ensured by udp_input */
+       const struct udp_hdr *udphdr = (const struct udp_hdr *)ip_next_header_ptr();
+@@ -265,6 +266,18 @@ recv_udp(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+       ip_addr_set(&buf->toaddr, ip_current_dest_addr());
+       buf->toport_chksum = udphdr->dest;
+     }
++#if LWIP_IPV6
++    if (ip_current_is_v6() && (conn->recv_tclass_flags & NETCONN_RECVTCLASS)) {
++      buf->tclass = (u8_t)IP6H_TC(ip6_current_header());
++      buf->flags |= NETBUF_FLAG_TCLASS;
++    }
++#endif /* LWIP_IPV6 */
++#if LWIP_IPV4
++    if (!ip_current_is_v6() && (conn->recv_tclass_flags & NETCONN_RECVTOS)) {
++      buf->tclass = IPH_TOS(ip4_current_header());
++      buf->flags |= NETBUF_FLAG_TOS;
++    }
++#endif /* LWIP_IPV4 */
+ #endif /* LWIP_NETBUF_RECVINFO */
+   }
+ 
+@@ -716,6 +729,9 @@ netconn_alloc(enum netconn_type t, netconn_callback callback)
+   conn->pending_err = ERR_OK;
+   conn->type = t;
+   conn->pcb.tcp = NULL;
++#if LWIP_NETBUF_RECVINFO && LWIP_UDP
++  conn->recv_tclass_flags = 0;
++#endif /* LWIP_NETBUF_RECVINFO && LWIP_UDP */
+ #if LWIP_NETCONN_FULLDUPLEX
+   conn->mbox_threads_waiting = 0;
+ #endif
+diff --git a/src/api/sockets.c b/src/api/sockets.c
+index d120078..c423b43 100644
+--- a/src/api/sockets.c
++++ b/src/api/sockets.c
+@@ -1175,7 +1175,7 @@ lwip_recvfrom_udp_raw(struct lwip_sock *sock, int flags, struct msghdr *msg, u16
+   msg->msg_flags = 0;
+ 
+   if (msg->msg_control) {
+-    u8_t wrote_msg = 0;
++    size_t control_used = 0;
+ #if LWIP_NETBUF_RECVINFO
+     /* Check if packet info was recorded */
+     if (buf->flags & NETBUF_FLAG_DESTADDR) {
+@@ -1189,19 +1189,42 @@ lwip_recvfrom_udp_raw(struct lwip_sock *sock, int flags, struct msghdr *msg, u16
+           chdr->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+           pkti->ipi_ifindex = buf->p->if_idx;
+           inet_addr_from_ip4addr(&pkti->ipi_addr, ip_2_ip4(netbuf_destaddr(buf)));
+-          msg->msg_controllen = CMSG_SPACE(sizeof(struct in_pktinfo));
+-          wrote_msg = 1;
++          control_used = CMSG_SPACE(sizeof(struct in_pktinfo));
+         } else {
+           msg->msg_flags |= MSG_CTRUNC;
+         }
+ #endif /* LWIP_IPV4 */
+       }
+     }
++#if LWIP_UDP
++    if ((NETCONNTYPE_GROUP(netconn_type(sock->conn)) == NETCONN_UDP) &&
++        (buf->flags & (NETBUF_FLAG_TOS | NETBUF_FLAG_TCLASS))) {
++      size_t tclass_len = (buf->flags & NETBUF_FLAG_TCLASS) ? sizeof(int) : sizeof(u8_t);
++      if (msg->msg_controllen - control_used >= CMSG_SPACE(tclass_len)) {
++        struct cmsghdr *chdr = (struct cmsghdr *)(void *)((u8_t *)msg->msg_control + control_used);
++        chdr->cmsg_len = CMSG_LEN(tclass_len);
++#if LWIP_IPV6
++        if (buf->flags & NETBUF_FLAG_TCLASS) {
++          int tclass = buf->tclass;
++          chdr->cmsg_level = IPPROTO_IPV6;
++          chdr->cmsg_type = IPV6_TCLASS;
++          MEMCPY(CMSG_DATA(chdr), &tclass, sizeof(tclass));
++        } else
++#endif /* LWIP_IPV6 */
++        {
++          chdr->cmsg_level = IPPROTO_IP;
++          chdr->cmsg_type = IP_TOS;
++          MEMCPY(CMSG_DATA(chdr), &buf->tclass, sizeof(buf->tclass));
++        }
++        control_used += CMSG_SPACE(tclass_len);
++      } else {
++        msg->msg_flags |= MSG_CTRUNC;
++      }
++    }
++#endif /* LWIP_UDP */
+ #endif /* LWIP_NETBUF_RECVINFO */
+ 
+-    if (!wrote_msg) {
+-      msg->msg_controllen = 0;
+-    }
++    msg->msg_controllen = (socklen_t)control_used;
+   }
+ 
+   /* If we don't peek the incoming message: zero lastdata pointer and free the netbuf */
+@@ -3060,6 +3083,12 @@ lwip_getsockopt_impl(int s, int level, int optname, void *optval, socklen_t *opt
+           LWIP_DEBUGF(SOCKETS_DEBUG, ("lwip_getsockopt(%d, IPPROTO_IP, IP_TOS) = %d\n",
+                                       s, *(int *)optval));
+           break;
++#if LWIP_IPV4 && LWIP_NETBUF_RECVINFO && LWIP_UDP
++        case IP_RECVTOS:
++          LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, *optlen, int, NETCONN_UDP);
++          *(int *)optval = (sock->conn->recv_tclass_flags & NETCONN_RECVTOS) != 0;
++          break;
++#endif /* LWIP_IPV4 && LWIP_NETBUF_RECVINFO && LWIP_UDP */
+ #if LWIP_IPV4 && LWIP_MULTICAST_TX_OPTIONS && LWIP_UDP
+         case IP_MULTICAST_TTL:
+           LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB(sock, *optlen, u8_t);
+@@ -3151,6 +3180,18 @@ lwip_getsockopt_impl(int s, int level, int optname, void *optval, socklen_t *opt
+     /* Level: IPPROTO_IPV6 */
+     case IPPROTO_IPV6:
+       switch (optname) {
++#if LWIP_NETBUF_RECVINFO && LWIP_UDP
++        case IPV6_RECVTCLASS:
++          LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, *optlen, int, NETCONN_UDP);
++#if LWIP_IPV4
++          if (!NETCONNTYPE_ISIPV6(netconn_type(sock->conn))) {
++            done_socket(sock);
++            return ENOPROTOOPT;
++          }
++#endif /* LWIP_IPV4 */
++          *(int *)optval = (sock->conn->recv_tclass_flags & NETCONN_RECVTCLASS) != 0;
++          break;
++#endif /* LWIP_NETBUF_RECVINFO && LWIP_UDP */
+         case IPV6_V6ONLY:
+           LWIP_SOCKOPT_CHECK_OPTLEN_CONN(sock, *optlen, int);
+           *(int *)optval = (netconn_get_ipv6only(sock->conn) ? 1 : 0);
+@@ -3505,6 +3546,16 @@ lwip_setsockopt_impl(int s, int level, int optname, const void *optval, socklen_
+           LWIP_DEBUGF(SOCKETS_DEBUG, ("lwip_setsockopt(%d, IPPROTO_IP, IP_TOS, ..)-> %d\n",
+                                       s, sock->conn->pcb.ip->tos));
+           break;
++#if LWIP_IPV4 && LWIP_NETBUF_RECVINFO && LWIP_UDP
++        case IP_RECVTOS:
++          LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
++          if (*(const int *)optval) {
++            sock->conn->recv_tclass_flags |= NETCONN_RECVTOS;
++          } else {
++            sock->conn->recv_tclass_flags &= (u8_t)~NETCONN_RECVTOS;
++          }
++          break;
++#endif /* LWIP_IPV4 && LWIP_NETBUF_RECVINFO && LWIP_UDP */
+ #if LWIP_NETBUF_RECVINFO
+         case IP_PKTINFO:
+           LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
+@@ -3628,6 +3679,22 @@ lwip_setsockopt_impl(int s, int level, int optname, const void *optval, socklen_
+     /* Level: IPPROTO_IPV6 */
+     case IPPROTO_IPV6:
+       switch (optname) {
++#if LWIP_NETBUF_RECVINFO && LWIP_UDP
++        case IPV6_RECVTCLASS:
++          LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
++#if LWIP_IPV4
++          if (!NETCONNTYPE_ISIPV6(netconn_type(sock->conn))) {
++            done_socket(sock);
++            return ENOPROTOOPT;
++          }
++#endif /* LWIP_IPV4 */
++          if (*(const int *)optval) {
++            sock->conn->recv_tclass_flags |= NETCONN_RECVTCLASS;
++          } else {
++            sock->conn->recv_tclass_flags &= (u8_t)~NETCONN_RECVTCLASS;
++          }
++          break;
++#endif /* LWIP_NETBUF_RECVINFO && LWIP_UDP */
+         case IPV6_V6ONLY:
+           LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB(sock, optlen, int);
+           if (*(const int *)optval) {
+diff --git a/src/include/lwip/api.h b/src/include/lwip/api.h
+index c2afaf2..fa65f5e 100644
+--- a/src/include/lwip/api.h
++++ b/src/include/lwip/api.h
+@@ -93,6 +93,13 @@ extern "C" {
+ /** A FIN has been received but not passed to the application yet */
+ #define NETCONN_FIN_RX_PENDING                0x80
+ 
++#if LWIP_NETBUF_RECVINFO && LWIP_UDP
++/** Record the IPv4 TOS of incoming datagrams. */
++#define NETCONN_RECVTOS    0x01
++/** Record the IPv6 traffic class of incoming datagrams. */
++#define NETCONN_RECVTCLASS 0x02
++#endif /* LWIP_NETBUF_RECVINFO && LWIP_UDP */
++
+ /* Helpers to process several netconn_types by the same code */
+ #define NETCONNTYPE_GROUP(t)         ((t)&0xF0)
+ #define NETCONNTYPE_DATAGRAM(t)      ((t)&0xE0)
+@@ -275,6 +282,10 @@ struct netconn {
+ #endif /* LWIP_SO_LINGER */
+   /** flags holding more netconn-internal state, see NETCONN_FLAG_* defines */
+   u8_t flags;
++#if LWIP_NETBUF_RECVINFO && LWIP_UDP
++  /** Enabled traffic-class receive options (NETCONN_RECV*). */
++  u8_t recv_tclass_flags;
++#endif /* LWIP_NETBUF_RECVINFO && LWIP_UDP */
+ #if LWIP_TCP
+   /** TCP: when data passed to netconn_write doesn't fit into the send buffer,
+       this temporarily stores the message.
+diff --git a/src/include/lwip/netbuf.h b/src/include/lwip/netbuf.h
+index 42a911b..20df11b 100644
+--- a/src/include/lwip/netbuf.h
++++ b/src/include/lwip/netbuf.h
+@@ -55,6 +55,10 @@ extern "C" {
+ #define NETBUF_FLAG_DESTADDR    0x01
+ /** This netbuf includes a checksum */
+ #define NETBUF_FLAG_CHKSUM      0x02
++/** This netbuf includes the received IPv4 TOS */
++#define NETBUF_FLAG_TOS         0x08
++/** This netbuf includes the received IPv6 traffic class */
++#define NETBUF_FLAG_TCLASS      0x10
+ 
+ /** "Network buffer" - contains data and addressing info */
+ struct netbuf {
+@@ -63,6 +67,9 @@ struct netbuf {
+   u16_t port;
+ #if LWIP_NETBUF_RECVINFO || LWIP_CHECKSUM_ON_COPY
+   u8_t flags;
++#if LWIP_NETBUF_RECVINFO && LWIP_UDP
++  u8_t tclass;
++#endif /* LWIP_NETBUF_RECVINFO && LWIP_UDP */
+   u16_t toport_chksum;
+ #if LWIP_NETBUF_RECVINFO
+   ip_addr_t toaddr;
+diff --git a/src/include/lwip/opt.h b/src/include/lwip/opt.h
+index d8c82d1..5ef7ec9 100644
+--- a/src/include/lwip/opt.h
++++ b/src/include/lwip/opt.h
+@@ -1195,7 +1195,12 @@
+ #endif
+ 
+ /**
+- * LWIP_NETBUF_RECVINFO==1: append destination addr and port to every netbuf.
++ * LWIP_NETBUF_RECVINFO==1: retain destination address and port in UDP
++ * netbufs and support the IP_RECVTOS and IPV6_RECVTCLASS socket options.
++ * Both traffic-class options are disabled by default. When enabled, recvmsg()
++ * returns IP_TOS (u8_t) or IPV6_TCLASS (int) ancillary data, respectively.
++ * As with packet info, the options apply to newly received datagrams;
++ * changing them does not affect datagrams already queued.
+  */
+ #if !defined LWIP_NETBUF_RECVINFO || defined __DOXYGEN__
+ #define LWIP_NETBUF_RECVINFO            0

@@ -1,39 +1,11 @@
-From: Sheng <hsdai22@m.fudan.edu.cn>
-Subject: [PATCH] Support UDP packet metadata for selectable IP families
-
-Unikraft platform socket adaptation. Base: lwIP 2.1 after native0016.
+Subject: Retain Unikraft packet-info and transmit metadata
+Base: pinned lwIP 2.1 after independent traffic class backport.
 
 diff --git a/src/api/api_msg.c b/src/api/api_msg.c
-index 3f08e03..3ea176a 100644
+index db36942..3fdab75 100644
 --- a/src/api/api_msg.c
 +++ b/src/api/api_msg.c
-@@ -258,6 +258,15 @@ recv_udp(void *arg, struct udp_pcb *pcb, struct pbuf *p,
-     ip_addr_set(&buf->addr, addr);
-     buf->port = port;
- #if LWIP_NETBUF_RECVINFO
-+    buf->flags = 0;
-+#if LWIP_IPV6
-+    if (ip_current_is_v6())
-+      buf->tos = IP6H_TC(ip6_current_header());
-+#endif
-+#if LWIP_IPV4
-+    if (!ip_current_is_v6())
-+      buf->tos = IPH_TOS(ip4_current_header());
-+#endif
-     if (conn->flags & NETCONN_FLAG_PKTINFO) {
-       /* get the UDP header - always in the first pbuf, ensured by udp_input */
-       const struct udp_hdr *udphdr = (const struct udp_hdr *)ip_next_header_ptr();
-@@ -715,6 +724,9 @@ netconn_alloc(enum netconn_type t, netconn_callback callback)
- 
-   conn->pending_err = ERR_OK;
-   conn->type = t;
-+#if LWIP_NETBUF_RECVINFO
-+  conn->recv_tos = 0;
-+#endif
-   conn->pcb.tcp = NULL;
- #if LWIP_NETCONN_FULLDUPLEX
-   conn->mbox_threads_waiting = 0;
-@@ -1551,6 +1563,74 @@ lwip_netconn_do_send(void *m)
+@@ -1567,6 +1567,74 @@ lwip_netconn_do_send(void *m)
  #endif
  #if LWIP_UDP
          case NETCONN_UDP:
@@ -92,7 +64,7 @@ index 3f08e03..3ea176a 100644
 +              break;
 +            }
 +            if (buf->flags & NETBUF_FLAG_TXTOS)
-+              pcb->tos = buf->tos;
++              pcb->tos = buf->tx_tos;
 +            if (nf && !ip_addr_isany(source)) {
 +              err = udp_sendto_if_src(pcb, buf->p, dest, port, nf, source);
 +            } else if (nf) {
@@ -109,26 +81,15 @@ index 3f08e03..3ea176a 100644
            if (ip_addr_isany(&msg->msg.b->addr) || IP_IS_ANY_TYPE_VAL(msg->msg.b->addr)) {
              err = udp_send_chksum(msg->conn->pcb.udp, msg->msg.b->p,
 diff --git a/src/api/sockets.c b/src/api/sockets.c
-index 5ae0810..fdb9e01 100644
+index c423b43..3a52150 100644
 --- a/src/api/sockets.c
 +++ b/src/api/sockets.c
-@@ -42,6 +42,10 @@
- #include <sys/time.h>
- 
- #include "lwip/opt.h"
-+#include <netinet/in.h>
-+#ifndef IP_RECVTOS
-+#define IP_RECVTOS 13
-+#endif
- 
- #if LWIP_SOCKET /* don't build if not configured for use in lwipopts.h */
- 
-@@ -1160,34 +1164,69 @@ lwip_recvfrom_udp_raw(struct lwip_sock *sock, int flags, struct msghdr *msg, u16
+@@ -1174,34 +1174,58 @@ lwip_recvfrom_udp_raw(struct lwip_sock *sock, int flags, struct msghdr *msg, u16
    /* Initialize flag output */
    msg->msg_flags = 0;
  
 -  if (msg->msg_control) {
--    u8_t wrote_msg = 0;
+-    size_t control_used = 0;
 +  {
 +    size_t capacity = msg->msg_control ? msg->msg_controllen : 0, used = 0;
  #if LWIP_NETBUF_RECVINFO
@@ -153,8 +114,7 @@ index 5ae0810..fdb9e01 100644
 -          chdr->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
 -          pkti->ipi_ifindex = buf->p->if_idx;
 -          inet_addr_from_ip4addr(&pkti->ipi_addr, ip_2_ip4(netbuf_destaddr(buf)));
--          msg->msg_controllen = CMSG_SPACE(sizeof(struct in_pktinfo));
--          wrote_msg = 1;
+-          control_used = CMSG_SPACE(sizeof(struct in_pktinfo));
 -        } else {
 -          msg->msg_flags |= MSG_CTRUNC;
 -        }
@@ -191,31 +151,36 @@ index 5ae0810..fdb9e01 100644
 +      } else
 +        msg->msg_flags |= MSG_CTRUNC;
      }
--#endif /* LWIP_NETBUF_RECVINFO */
--
--    if (!wrote_msg) {
--      msg->msg_controllen = 0;
-+    if (sock->conn->recv_tos) {
-+      int tos = buf->tos;
-+      u8_t tos4 = buf->tos;
-+      length = IP_IS_V6(&buf->addr) ? sizeof(tos) : sizeof(tos4);
-+      if (capacity - used >= CMSG_SPACE(length)) {
-+        struct cmsghdr *c = (struct cmsghdr *)((char *)msg->msg_control + used);
-+        c->cmsg_level = IP_IS_V6(&buf->addr) ? IPPROTO_IPV6 : IPPROTO_IP;
-+        c->cmsg_type = IP_IS_V6(&buf->addr) ? IPV6_TCLASS : IP_TOS;
-+        c->cmsg_len = CMSG_LEN(length);
-+        memcpy(CMSG_DATA(c),
-+               IP_IS_V6(&buf->addr) ? (void *)&tos : (void *)&tos4, length);
-+        used += CMSG_SPACE(length);
-+      } else
-+        msg->msg_flags |= MSG_CTRUNC;
+ #if LWIP_UDP
+     if ((NETCONNTYPE_GROUP(netconn_type(sock->conn)) == NETCONN_UDP) &&
+         (buf->flags & (NETBUF_FLAG_TOS | NETBUF_FLAG_TCLASS))) {
+       size_t tclass_len = (buf->flags & NETBUF_FLAG_TCLASS) ? sizeof(int) : sizeof(u8_t);
+-      if (msg->msg_controllen - control_used >= CMSG_SPACE(tclass_len)) {
+-        struct cmsghdr *chdr = (struct cmsghdr *)(void *)((u8_t *)msg->msg_control + control_used);
++      if (capacity - used >= CMSG_SPACE(tclass_len)) {
++        struct cmsghdr *chdr = (struct cmsghdr *)(void *)((u8_t *)msg->msg_control + used);
+         chdr->cmsg_len = CMSG_LEN(tclass_len);
+ #if LWIP_IPV6
+         if (buf->flags & NETBUF_FLAG_TCLASS) {
+@@ -1216,15 +1240,14 @@ lwip_recvfrom_udp_raw(struct lwip_sock *sock, int flags, struct msghdr *msg, u16
+           chdr->cmsg_type = IP_TOS;
+           MEMCPY(CMSG_DATA(chdr), &buf->tclass, sizeof(buf->tclass));
+         }
+-        control_used += CMSG_SPACE(tclass_len);
++        used += CMSG_SPACE(tclass_len);
+       } else {
+         msg->msg_flags |= MSG_CTRUNC;
+       }
      }
-+#endif
+ #endif /* LWIP_UDP */
+ #endif /* LWIP_NETBUF_RECVINFO */
+-
+-    msg->msg_controllen = (socklen_t)control_used;
 +    msg->msg_controllen = used;
    }
  
    /* If we don't peek the incoming message: zero lastdata pointer and free the netbuf */
-@@ -1449,8 +1488,11 @@ lwip_sendmsg(int s, const struct msghdr *msg, int flags)
+@@ -1486,8 +1509,11 @@ lwip_sendmsg(int s, const struct msghdr *msg, int flags)
    LWIP_ERROR("lwip_sendmsg: unsupported flags", (flags & ~(MSG_DONTWAIT | MSG_MORE)) == 0,
               sock_set_errno(sock, EOPNOTSUPP); done_socket(sock); return -1;);
  
@@ -229,7 +194,7 @@ index 5ae0810..fdb9e01 100644
    LWIP_UNUSED_ARG(msg->msg_flags);
  
    if (NETCONNTYPE_GROUP(netconn_type(sock->conn)) == NETCONN_TCP) {
-@@ -1490,6 +1532,60 @@ lwip_sendmsg(int s, const struct msghdr *msg, int flags)
+@@ -1527,6 +1553,60 @@ lwip_sendmsg(int s, const struct msghdr *msg, int flags)
        SOCKADDR_TO_IPADDR_PORT((const struct sockaddr *)msg->msg_name, &chain_buf.addr, remote_port);
        netbuf_fromport(&chain_buf) = remote_port;
      }
@@ -279,7 +244,7 @@ index 5ae0810..fdb9e01 100644
 +          memcpy(&tos, CMSG_DATA(c), sizeof(tos));
 +          if (tos < 0 || tos > 255 || (chain_buf.flags & NETBUF_FLAG_TXTOS))
 +            goto bad_control;
-+          chain_buf.tos = tos;
++          chain_buf.tx_tos = tos;
 +          chain_buf.flags |= NETBUF_FLAG_TXTOS;
 +        } else
 +          goto bad_control;
@@ -290,7 +255,7 @@ index 5ae0810..fdb9e01 100644
  #if LWIP_NETIF_TX_SINGLE_PBUF
      for (i = 0; i < msg->msg_iovlen; i++) {
        size += msg->msg_iov[i].iov_len;
-@@ -1516,7 +1612,8 @@ lwip_sendmsg(int s, const struct msghdr *msg, int flags)
+@@ -1553,7 +1633,8 @@ lwip_sendmsg(int s, const struct msghdr *msg, int flags)
        {
          /* This can be improved by using LWIP_CHKSUM_COPY() and aggregating the checksum for each IO vector */
          u16_t chksum = ~inet_chksum_pbuf(chain_buf.p);
@@ -300,7 +265,7 @@ index 5ae0810..fdb9e01 100644
        }
  #endif /* LWIP_CHECKSUM_ON_COPY */
        err = ERR_OK;
-@@ -1575,7 +1672,11 @@ lwip_sendmsg(int s, const struct msghdr *msg, int flags)
+@@ -1612,7 +1693,11 @@ lwip_sendmsg(int s, const struct msghdr *msg, int flags)
      sock_set_errno(sock, err_to_errno(err));
      done_socket(sock);
      return (err == ERR_OK ? size : -1);
@@ -313,7 +278,7 @@ index 5ae0810..fdb9e01 100644
      sock_set_errno(sock, EMSGSIZE);
      netbuf_free(&chain_buf);
      done_socket(sock);
-@@ -1630,7 +1731,7 @@ lwip_sendto(int s, const void *data, size_t size, int flags,
+@@ -1667,7 +1752,7 @@ lwip_sendto(int s, const void *data, size_t size, int flags,
  
    /* initialize a buffer */
    buf.p = buf.ptr = NULL;
@@ -322,32 +287,10 @@ index 5ae0810..fdb9e01 100644
    buf.flags = 0;
  #endif /* LWIP_CHECKSUM_ON_COPY */
    if (to) {
-@@ -3495,6 +3596,11 @@ lwip_setsockopt_impl(int s, int level, int optname, const void *optval, socklen_
-                                       s, sock->conn->pcb.ip->tos));
-           break;
- #if LWIP_NETBUF_RECVINFO
-+        case IP_RECVTOS:
-+          LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int,
-+                                                  NETCONN_UDP);
-+          sock->conn->recv_tos = !!*(const int *)optval;
-+          break;
-         case IP_PKTINFO:
-           LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
-           if (*(const int *)optval) {
-@@ -3617,16 +3723,31 @@ lwip_setsockopt_impl(int s, int level, int optname, const void *optval, socklen_
+@@ -3679,6 +3764,15 @@ lwip_setsockopt_impl(int s, int level, int optname, const void *optval, socklen_
      /* Level: IPPROTO_IPV6 */
      case IPPROTO_IPV6:
        switch (optname) {
--        case IPV6_V6ONLY:
--          LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB(sock, optlen, int);
--          if (*(const int *)optval) {
--            netconn_set_ipv6only(sock->conn, 1);
--          } else {
--            netconn_set_ipv6only(sock->conn, 0);
--          }
--          LWIP_DEBUGF(SOCKETS_DEBUG, ("lwip_setsockopt(%d, IPPROTO_IPV6, IPV6_V6ONLY, ..) -> %d\n",
--                                      s, (netconn_get_ipv6only(sock->conn) ? 1 : 0)));
--          break;
 +#if LWIP_NETBUF_RECVINFO
 +      case IPV6_RECVPKTINFO:
 +        LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
@@ -356,60 +299,30 @@ index 5ae0810..fdb9e01 100644
 +        else
 +          sock->conn->flags &= ~NETCONN_FLAG_PKTINFO;
 +        break;
-+      case IPV6_RECVTCLASS:
-+        LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
-+        sock->conn->recv_tos = !!*(const int *)optval;
-+        break;
 +#endif
-+      case IPV6_V6ONLY:
-+        LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB(sock, optlen, int);
-+        if (*(const int *)optval) {
-+          netconn_set_ipv6only(sock->conn, 1);
-+        } else {
-+          netconn_set_ipv6only(sock->conn, 0);
-+        }
-+        LWIP_DEBUGF(
-+            SOCKETS_DEBUG,
-+            ("lwip_setsockopt(%d, IPPROTO_IPV6, IPV6_V6ONLY, ..) -> %d\n", s,
-+             (netconn_get_ipv6only(sock->conn) ? 1 : 0)));
-+        break;
- #if LWIP_IPV6_MLD
-         case IPV6_JOIN_GROUP:
-         case IPV6_LEAVE_GROUP: {
-diff --git a/src/include/lwip/api.h b/src/include/lwip/api.h
-index c2afaf2..9a84818 100644
---- a/src/include/lwip/api.h
-+++ b/src/include/lwip/api.h
-@@ -216,6 +216,9 @@ typedef void (* netconn_callback)(struct netconn *, enum netconn_evt, u16_t len)
- 
- /** A netconn descriptor */
- struct netconn {
-+#if LWIP_NETBUF_RECVINFO
-+  u8_t recv_tos;
-+#endif
-   /** type of the netconn (TCP, UDP or RAW) */
-   enum netconn_type type;
-   /** current state of the netconn */
+ #if LWIP_NETBUF_RECVINFO && LWIP_UDP
+         case IPV6_RECVTCLASS:
+           LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
 diff --git a/src/include/lwip/netbuf.h b/src/include/lwip/netbuf.h
-index 42a911b..3cdf65f 100644
+index 20df11b..c54c9b9 100644
 --- a/src/include/lwip/netbuf.h
 +++ b/src/include/lwip/netbuf.h
-@@ -55,6 +55,8 @@ extern "C" {
- #define NETBUF_FLAG_DESTADDR    0x01
- /** This netbuf includes a checksum */
- #define NETBUF_FLAG_CHKSUM      0x02
-+#define NETBUF_FLAG_TXINFO 0x04
-+#define NETBUF_FLAG_TXTOS 0x08
+@@ -59,6 +59,8 @@ extern "C" {
+ #define NETBUF_FLAG_TOS         0x08
+ /** This netbuf includes the received IPv6 traffic class */
+ #define NETBUF_FLAG_TCLASS      0x10
++#define NETBUF_FLAG_TXINFO      0x20
++#define NETBUF_FLAG_TXTOS       0x40
  
  /** "Network buffer" - contains data and addressing info */
  struct netbuf {
-@@ -66,6 +68,9 @@ struct netbuf {
+@@ -73,6 +75,9 @@ struct netbuf {
    u16_t toport_chksum;
  #if LWIP_NETBUF_RECVINFO
    ip_addr_t toaddr;
 +  ip_addr_t tx_src;
 +  u8_t tx_ifindex;
-+  u8_t tos;
++  u8_t tx_tos;
  #endif /* LWIP_NETBUF_RECVINFO */
  #endif /* LWIP_NETBUF_RECVINFO || LWIP_CHECKSUM_ON_COPY */
  };
